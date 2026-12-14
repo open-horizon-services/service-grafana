@@ -1,0 +1,211 @@
+name: Check for new Grafana release
+
+# Daily detector for new grafana/grafana releases (see issue #13).
+# Opens (or edits) a single `grafana-update` issue when Docker Hub has a
+# release newer than the DOCKER_IMAGE_VERSION pinned in the Makefile.
+# That issue is the only notification: no other channels, no assignments,
+# and no comments (except closing a superseded issue when a security
+# release replaces a plain-release update issue).
+
+on:
+  schedule:
+    # Daily, off the top of the hour when scheduled runs are most delayed.
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# Never run two detectors at once: concurrent runs could open duplicates.
+concurrency:
+  group: check-grafana-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Check Docker Hub for a newer Grafana release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          fail() { echo "::error::$*"; exit 1; }
+
+          # Candidate tags: X.Y.Z or X.Y.Z-security-NN. This excludes
+          # nightly*, latest*, minor aliases (13.2) and the -slim, -ubuntu
+          # and -distroless variants.
+          is_candidate() {
+            [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-security-[0-9]+)?$ ]]
+          }
+
+          # Numeric ordering key (major, minor, patch, security), where
+          # security is the NN number, or 0 for a plain release. Zero
+          # padded (10# defeats octal surprises for 08/09) so a plain
+          # string comparison orders versions, e.g.
+          # 13.2.4 < 13.2.4-security-01 < 13.2.4-security-02 < 13.2.5.
+          version_key() {
+            local v="$1" sec=0
+            case "$v" in
+              *-security-*) sec="${v##*-security-}"; v="${v%%-security-*}" ;;
+            esac
+            local IFS=.
+            # shellcheck disable=SC2206
+            set -- $v
+            printf '%05d%05d%05d%05d' "$((10#$1))" "$((10#$2))" "$((10#$3))" "$((10#$sec))"
+          }
+
+          is_security_version() { [[ "$1" == *-security-* ]]; }
+
+          # Read tag names on stdin, print the candidate with the highest key.
+          latest_candidate() {
+            local best="" best_key="" t k
+            while IFS= read -r t; do
+              is_candidate "$t" || continue
+              k=$(version_key "$t")
+              if [ -z "$best" ] || [[ "$k" > "$best_key" ]]; then
+                best="$t"; best_key="$k"
+              fi
+            done
+            printf '%s' "$best"
+          }
+
+          # --- Pinned version from the Makefile -------------------------
+          pin=$(sed -n 's/^export DOCKER_IMAGE_VERSION[^=]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p' Makefile | head -n 1)
+          [ -n "$pin" ] || fail "DOCKER_IMAGE_VERSION not found in Makefile"
+          is_candidate "$pin" || fail "Pinned DOCKER_IMAGE_VERSION '$pin' is not a version tag (still 'latest'? Pin a release first, see issue #12)"
+          echo "Pinned version: $pin"
+
+          # --- Latest candidate on Docker Hub ---------------------------
+          tags_file=$(mktemp)
+          url="https://hub.docker.com/v2/repositories/grafana/grafana/tags?page_size=100&ordering=last_updated"
+          pages=0
+          while [ -n "$url" ] && [ "$pages" -lt 10 ]; do
+            page_file=$(mktemp)
+            curl -fsSL --retry 3 "$url" -o "$page_file" \
+              || fail "Docker Hub query failed for $url"
+            jq -r '.results[]?.name' "$page_file" >> "$tags_file"
+            url=$(jq -r '.next // empty' "$page_file")
+            pages=$((pages + 1))
+            rm -f "$page_file"
+          done
+          [ -s "$tags_file" ] || fail "Docker Hub returned no tags for grafana/grafana"
+
+          latest=$(latest_candidate < "$tags_file")
+          rm -f "$tags_file"
+          [ -n "$latest" ] || fail "No candidate release tags found on Docker Hub"
+          echo "Latest version: $latest"
+
+          if [[ ! "$(version_key "$latest")" > "$(version_key "$pin")" ]]; then
+            echo "$latest is not newer than pinned $pin; nothing to do."
+            exit 0
+          fi
+
+          is_security=false
+          is_security_version "$latest" && is_security=true
+
+          # GitHub release tag uses '+' where Docker Hub uses '-':
+          # Docker 13.0.1-security-01 is release v13.0.1+security-01.
+          gh_tag="v${latest/-security-/+security-}"
+          if [ "$is_security" = true ]; then
+            new_title="Security: Update pinned Grafana version to $latest"
+          else
+            new_title="Update pinned Grafana version to $latest"
+          fi
+
+          body_file=$(mktemp)
+          trap 'rm -f "$body_file"' EXIT
+          cat > "$body_file" <<BODY
+          A newer Grafana release is available on Docker Hub (\`grafana/grafana\`).
+
+          - Pinned version (\`DOCKER_IMAGE_VERSION\` in \`Makefile\`): \`$pin\`
+          - New version: \`$latest\`
+          - Release notes: https://github.com/grafana/grafana/releases/tag/$gh_tag
+
+          Checklist:
+
+          - [ ] Bump \`DOCKER_IMAGE_VERSION\` in \`Makefile\` to \`$latest\`
+          - [ ] Bump \`SERVICE_VERSION\` in \`Makefile\`
+          - [ ] Run \`make deploy-check\`
+          - [ ] Smoke test: \`make\`, then \`make test\`
+          BODY
+
+          # --- Labels (best effort: a missing label must not lose the issue)
+          ensure_label() {
+            local name="$1" description="$2" color="$3"
+            if gh label list --limit 200 --json name --jq -r '.[].name' 2>/dev/null | grep -qx "$name"; then
+              return 0
+            fi
+            if gh label create "$name" --description "$description" --color "$color" 2>/dev/null; then
+              return 0
+            fi
+            echo "::warning::Label '$name' does not exist and could not be created (needs push access?); continuing without it"
+            return 1
+          }
+
+          issue_labels=(--label enhancement)
+          if ensure_label grafana-update "Pinned Grafana version is behind the latest release" B60205; then
+            issue_labels+=(--label grafana-update)
+          fi
+          if [ "$is_security" = true ] && ensure_label security "Security update" B60205; then
+            issue_labels+=(--label security)
+          fi
+
+          # --- Existing open update issue? ------------------------------
+          existing_json=$(gh issue list --state open --label grafana-update --json number,title --limit 20 2>/dev/null || echo '[]')
+          count=$(printf '%s' "$existing_json" | jq 'length')
+          if [ "$count" -eq 0 ]; then
+            # Fallback (e.g. the label could not be managed): find our own
+            # issues by their title instead of opening a duplicate.
+            existing_json=$(gh issue list --state open --search '"Update pinned Grafana version to"' --json number,title --limit 20 2>/dev/null || echo '[]')
+            count=$(printf '%s' "$existing_json" | jq 'length')
+          fi
+
+          if [ "$count" -gt 1 ]; then
+            echo "::warning::Found $count open Grafana update issues; acting on the newest (#$(printf '%s' "$existing_json" | jq -r '.[0].number')) only"
+          fi
+
+          if [ "$count" -ge 1 ]; then
+            number=$(printf '%s' "$existing_json" | jq -r '.[0].number')
+            old_title=$(printf '%s' "$existing_json" | jq -r '.[0].title')
+            old_target=""
+            if [[ "$old_title" =~ ([0-9]+\.[0-9]+\.[0-9]+(-security-[0-9]+)?) ]]; then
+              old_target="${BASH_REMATCH[1]}"
+            fi
+            if [ -z "$old_target" ]; then
+              echo "::warning::Open update issue #$number has no parseable target version in its title ('$old_title'); leaving it for manual triage"
+              exit 0
+            fi
+            if [[ "$(version_key "$old_target")" == "$(version_key "$latest")" ]]; then
+              echo "Issue #$number already covers $latest; nothing to do."
+              exit 0
+            fi
+            if [[ "$(version_key "$old_target")" > "$(version_key "$latest")" ]]; then
+              echo "Issue #$number covers newer $old_target; nothing to do."
+              exit 0
+            fi
+            # The open issue targets an older version than $latest.
+            if [ "$is_security" = true ]; then
+              new_url=$(gh issue create --title "$new_title" --body-file "$body_file" "${issue_labels[@]}") \
+                || fail "Failed to create security update issue for $latest"
+              new_number=$(gh issue view "$new_url" --json number --jq '.number') \
+                || fail "Created $new_url but could not read its number"
+              gh issue close "$number" --comment "Superseded by security update #$new_number ($latest). Closing this older update issue automatically." \
+                || fail "Opened #$new_number but failed to close superseded issue #$number"
+              echo "Opened security issue #$new_number ($new_url) and closed #$number as superseded."
+            else
+              # Plain release: edit in place, no comment, no re-notification.
+              gh issue edit "$number" --title "$new_title" --body-file "$body_file" \
+                || fail "Failed to edit issue #$number in place to $latest"
+              echo "Updated issue #$number in place to $latest."
+            fi
+            exit 0
+          fi
+
+          new_url=$(gh issue create --title "$new_title" --body-file "$body_file" "${issue_labels[@]}") \
+            || fail "Failed to create update issue for $latest"
+          echo "Opened update issue: $new_url"
