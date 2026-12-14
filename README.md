@@ -79,6 +79,60 @@ The initial user is 'admin' with password 'admin'.
 
 To create [the service definition](https://github.com/open-horizon/examples/blob/master/edge/services/helloworld/CreateService.md#build-publish-your-hw), publish it to the hub, and then form an agreement to download and run Grafana, enter `make publish`.  When installation is complete and an agreement has been formed, exit the watch command with Control-C.  You may then open a browser pointing to Grafana by entering `make browse` or visiting [http://localhost:3000/](http://localhost:3000/) in a web browser.
 
+## Passing configuration to a deployment
+
+There are two different times at which values are set, and they go in different files. Mixing them up is the usual reason a value appears to be ignored.
+
+### Publish-time values (the `$VARIABLES` in `horizon/service.definition.json`)
+
+`horizon/service.definition.json` contains `$VARIABLES` that are substituted from the environment when the definition is published. They come from the `Makefile` (for example `HZN_ORG_ID`, `SERVICE_NAME`, `SERVICE_VERSION`, `ARCH`, `DOCKER_IMAGE_BASE`, `DOCKER_IMAGE_VERSION`, `DOCKER_VOLUME_NAME`) and can be overridden per publish:
+
+```shell
+make check      # shows every variable, its default and the rendered definition
+DOCKER_IMAGE_VERSION=13.2.4 SERVICE_VERSION=0.1.0 make publish-service
+```
+
+Changing the definition itself (image, ports, binds, environment) requires republishing, and a new `SERVICE_VERSION` if the old one is already in the Exchange.
+
+### Agreement-time values (`userInput`)
+
+Values a deployer chooses per node/agreement are declared under `userInput` in `horizon/service.definition.json`. This service currently declares exactly one:
+
+| Name | Type | Default | Used for |
+|---|---|---|---|
+| `MY_TIME_ZONE` | string | `America/New_York` | Local runs: `make run` passes it to the container as `TZ`. |
+
+The deployer supplies the value in the node policy `userInput` array; `horizon/userinput.json` in this repo uses the same shape for `make deploy-check` and manual testing. Edit the `value` there, e.g.:
+
+```json
+{
+    "name": "MY_TIME_ZONE",
+    "value": "Europe/Berlin"
+}
+```
+
+**Known gap:** `MY_TIME_ZONE` is declared but is not referenced anywhere in the `deployment` section of `horizon/service.definition.json`, so in a Horizon deployment it is recorded but never reaches the container. Local `make run` does pass it (`-e TZ=$(MY_TIME_ZONE)`).
+
+### Passing a new configuration value to Grafana
+
+To get a value into the Grafana process in a Horizon deployment, all three steps are needed:
+
+1. Declare it under `userInput` in `horizon/service.definition.json` (copy the `MY_TIME_ZONE` entry and rename it).
+2. Reference it from the deployment `environment` array, for example closing the gap above with `"TZ=$MY_TIME_ZONE"`, or a Grafana setting such as `"GF_SECURITY_ADMIN_PASSWORD=$GRAFANA_ADMIN_PASSWORD"`. Declare config you do *not* want deployers to choose directly in the definition/environment instead, not as `userInput`.
+3. Republish with a bumped `SERVICE_VERSION` (`make publish-service`), then set the value per node (node policy `userInput`, or `horizon/userinput.json` for deploy-check).
+
+For a purely local test the equivalent is a `make` variable: `MY_TIME_ZONE=Europe/Berlin make` (see `make check`).
+
+Note that `userInput` environment values only cover settings the Grafana image reads from its environment. Pre-connecting a data source or pre-loading a dashboard is **not** an environment value: it needs Grafana provisioning files mounted into the container (a `binds` entry plus `GF_PATHS_PROVISIONING` pointing at it). The current definition mounts only the data volume (`$DOCKER_VOLUME_NAME:/var/lib/grafana`), so provisioning requires definition changes — a new bind and the provisioning files — not just a `userInput` value.
+
+## Keeping the pinned Grafana version current
+
+`.github/workflows/check-grafana-release.yml` runs daily (06:17 UTC, and on manual `workflow_dispatch`) and compares the `DOCKER_IMAGE_VERSION` pinned in the `Makefile` against the newest candidate tag on Docker Hub (`grafana/grafana`). Candidate tags are `X.Y.Z` and `X.Y.Z-security-NN` only; `nightly`, minor aliases and `-slim`/`-ubuntu`/`-distroless` variants are ignored, and a security build on an older release line does not count as newer.
+
+When a newer release exists it opens exactly one issue labelled `grafana-update` (titled "Update pinned Grafana version to X.Y.Z", or prefixed `Security:` for security builds). That issue is the only notification. A newer plain release edits the existing issue in place; a security release opens a new issue and closes the older one as superseded. The run fails visibly if the pin is not a version tag (for example still `latest`) or Docker Hub cannot be reached.
+
+Note: GitHub disables scheduled workflows in public repositories after 60 days without repository activity; re-enable the workflow if the daily run stops.
+
 ## Advanced details
 
 ### Debugging
